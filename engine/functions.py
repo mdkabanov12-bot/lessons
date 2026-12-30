@@ -15,7 +15,6 @@ def project_point(x, y, z, cam_x, cam_y, cam_z, cam_yaw, cam_pitch, fov, width, 
     dx = x - cam_x
     dy = y - cam_y
     dz = z - cam_z
-
     cos_yaw = math.cos(cam_yaw)
     sin_yaw = math.sin(cam_yaw)
     rx = dx * cos_yaw - dz * sin_yaw
