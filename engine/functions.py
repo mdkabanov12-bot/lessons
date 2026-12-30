@@ -1,22 +1,25 @@
 import math
 import pygame
+import numpy as np
 
 NEAR_PLANE = 0.1
 DEFAULT_FOV = 90
 
+
 def to_radians(degrees):
     return degrees * math.pi / 180.0
 
+
 def project_point(x, y, z, cam_x, cam_y, cam_z, cam_yaw, cam_pitch, fov, width, height):
-    # Перевод точки в локальную систему камеры и поворот по осям
+    """Возвращает (screen_x, screen_y, final_z) или None."""
     dx = x - cam_x
     dy = y - cam_y
     dz = z - cam_z
 
     cos_yaw = math.cos(cam_yaw)
     sin_yaw = math.sin(cam_yaw)
-    rx = dx * cos_yaw + dz * sin_yaw
-    rz = -dx * sin_yaw + dz * cos_yaw
+    rx = dx * cos_yaw - dz * sin_yaw
+    rz = dx * sin_yaw + dz * cos_yaw
 
     cos_pitch = math.cos(cam_pitch)
     sin_pitch = math.sin(cam_pitch)
@@ -24,112 +27,156 @@ def project_point(x, y, z, cam_x, cam_y, cam_z, cam_yaw, cam_pitch, fov, width, 
     final_z = dy * sin_pitch + rz * cos_pitch
 
     if final_z <= NEAR_PLANE:
-       return None
+        return None
 
-    # Перспективная проекция
     fov_rad = to_radians(fov)
     scale = (width / 2) / math.tan(fov_rad / 2)
     try:
         proj_x = (rx * scale) / final_z
         proj_y = (ry * scale) / final_z
-    except:
+    except ZeroDivisionError:
         return None
 
-    screen_x = width // 2 + int(proj_x)
-    screen_y = height // 2 - int(proj_y)
+    screen_x = width // 2 + proj_x
+    screen_y = height // 2 - proj_y
 
     return screen_x, screen_y, final_z
 
-def draw_filled_triangle(screen, points_2d, color):
-    if len(points_2d) < 3:
+
+# ----------------------------------------------------------------------
+#  Z-buffer на numpy
+# ----------------------------------------------------------------------
+class ZBuffer:
+    def __init__(self, width, height):
+        self.width = width
+        self.height = height
+        # shape (width, height) — как в pygame.surfarray (x, y)
+        self.buf = np.full((width, height), np.inf, dtype=np.float32)
+
+    def reset(self):
+        self.buf.fill(np.inf)
+
+
+# ----------------------------------------------------------------------
+#  Растеризация с z-buffer (numpy, построчно)
+# ----------------------------------------------------------------------
+def draw_triangle_zbuf(screen_arr, zbuf, p1, p2, p3, color):
+    """
+    screen_arr — numpy-массив (W, H, 3) из pygame.surfarray
+    zbuf       — numpy-массив (W, H) float32
+    p1, p2, p3 — (sx, sy, z), sx/sy float, z > 0
+    color      — (r, g, b)
+    """
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    x3, y3, z3 = p3
+
+    H, W = zbuf.shape[1], zbuf.shape[0]
+
+    # Ограничивающий прямоугольник
+    min_x = max(0, int(math.floor(min(x1, x2, x3))))
+    max_x = min(W - 1, int(math.ceil(max(x1, x2, x3))))
+    min_y = max(0, int(math.floor(min(y1, y2, y3))))
+    max_y = min(H - 1, int(math.ceil(max(y1, y2, y3))))
+
+    if min_x > max_x or min_y > max_y:
         return
 
-    # Сортировка вершин по Y для растеризации сверху вниз
-    pts = sorted(points_2d, key=lambda k: k[1])
-    p1, p2, p3 = pts[0], pts[1], pts[2]
-    x1, y1 = p1
-    x2, y2 = p2
-    x3, y3 = p3
+    # Площадь
+    area = (x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)
+    if area == 0:
+        return
+    inv_area = 1.0 / area
 
-    def interpolate(y_start, y_end, x_start, x_end):
-        if y_end == y_start:
-            return []
-        slope = (x_end - x_start) / (y_end - y_start)
-        xs = []
-        for y in range(int(y_start), int(y_end)):
-            x = x_start + (y - y_start) * slope
-            xs.append(x)
-        return xs
+    inv_z1 = 1.0 / z1
+    inv_z2 = 1.0 / z2
+    inv_z3 = 1.0 / z3
 
-    # Вычисление границ треугольника по строкам
-    left_xs = interpolate(y1, y3, x1, x3)
-    right_xs_top = interpolate(y1, y2, x1, x2)
-    right_xs_bottom = interpolate(y2, y3, x2, x3)
-    right_xs = right_xs_top + right_xs_bottom
+    # Сетка пикселей (X, Y) — broadcasting
+    xs = np.arange(min_x, max_x + 1, dtype=np.float32) + 0.5
+    ys = np.arange(min_y, max_y + 1, dtype=np.float32) + 0.5
+    X, Y = np.meshgrid(xs, ys, indexing='ij')  # shape (nx, ny)
 
-    # Заливка горизонтальными линиями
-    for i in range(len(left_xs)):
-        if i >= len(right_xs):
-            break
-        x_left = int(left_xs[i])
-        x_right = int(right_xs[i])
-        y_current = y1 + i
-        
-        if x_left > x_right:
-            x_left, x_right = x_right, x_left
-            
-        width_rect = max(1, x_right - x_left)
-        pygame.draw.rect(screen, color, (x_left, y_current, width_rect, 1))
+    # Барицентрические координаты (векторно)
+    w1 = ((x2 - X) * (y3 - Y) - (x3 - X) * (y2 - Y)) * inv_area
+    w2 = ((x3 - X) * (y1 - Y) - (x1 - X) * (y3 - Y)) * inv_area
+    w3 = 1.0 - w1 - w2
 
+    # Маска «внутри треугольника»
+    inside = (w1 >= -1e-6) & (w2 >= -1e-6) & (w3 >= -1e-6)
+    if not inside.any():
+        return
+
+    # Интерполируем обратную глубину
+    inv_z = w1 * inv_z1 + w2 * inv_z2 + w3 * inv_z3
+    # там, где inv_z <= 0 — отбрасываем
+    valid = inside & (inv_z > 0)
+    if not valid.any():
+        return
+
+    z = np.empty_like(inv_z)
+    z[valid] = 1.0 / inv_z[valid]
+
+    # Сравнение с zbuffer только для валидных пикселей
+    sub_zbuf = zbuf[min_x:max_x + 1, min_y:max_y + 1]
+    closer = valid & (z < sub_zbuf)
+
+    if not closer.any():
+        return
+
+    # Обновляем zbuffer
+    sub_zbuf[closer] = z[closer]
+
+    # Обновляем экран
+    sub_screen = screen_arr[min_x:max_x + 1, min_y:max_y + 1, :]
+    sub_screen[closer] = color
+
+
+# ----------------------------------------------------------------------
+#  Подготовка и рендер
+# ----------------------------------------------------------------------
 def prepare_mesh_faces(vertices, indices, colors=None):
-    """Преобразует сырые вершины и индексы в список словарей для рендера."""
     faces_data = []
     color_count = len(colors) if colors else 0
-    
+
     for i, face_idx in enumerate(indices):
         v1 = vertices[face_idx[0]]
         v2 = vertices[face_idx[1]]
         v3 = vertices[face_idx[2]]
-        
-        color = None
-        if colors:
-            color = colors[i % color_count]
-        else:
-            color = (255, 255, 255)
-            
+
+        color = colors[i % color_count] if colors else (255, 255, 255)
+
         faces_data.append({
             'verts': [v1, v2, v3],
             'color': color
         })
     return faces_data
 
-def render_mesh(screen, faces_data, camera, width, height, fov=DEFAULT_FOV):
-    """Сортирует, проецирует и рисует все грани модели."""
-    # Сортировка граней по расстоянию до центра (дальние рисуются первыми)
-    sorted_faces = sorted(
-        faces_data, 
-        key=lambda f: math.sqrt(
-            ((f['verts'][0][0] + f['verts'][1][0] + f['verts'][2][0])/3 - camera.position[0])**2 +
-            ((f['verts'][0][1] + f['verts'][1][1] + f['verts'][2][1])/3 - camera.position[1])**2 +
-            ((f['verts'][0][2] + f['verts'][1][2] + f['verts'][2][2])/3 - camera.position[2])**2
-        ),
-        reverse=True
-    )
 
-    drawn_count = 0
+def render_mesh(screen, faces_data, camera, width, height, fov=DEFAULT_FOV, zbuffer=None, screen_arr=None):
+    """
+    Рисует все грани с z-buffer.
+    screen_arr — numpy (W, H, 3) из pygame.surfarray (обязательно для быстрой версии)
+    zbuffer    — ZBuffer
+    """
+    if zbuffer is None:
+        zbuffer = ZBuffer(width, height)
+
+    if screen_arr is None:
+        screen_arr = pygame.surfarray.pixels3d(screen)
+
     cam_pos = camera.position
     cam_rot = camera.rotation
 
-    for face in sorted_faces:
+    drawn_count = 0
+    for face in faces_data:
         v1, v2, v3 = face['verts']
-        
-        p1 = project_point(v1[0], v1[1], v1[2], *cam_pos, *cam_rot, fov, width, height)
-        p2 = project_point(v2[0], v2[1], v2[2], *cam_pos, *cam_rot, fov, width, height)
-        p3 = project_point(v3[0], v3[1], v3[2], *cam_pos, *cam_rot, fov, width, height)
+        p1 = project_point(v1[0]/10, v1[1]/10, v1[2]/10, *cam_pos, *cam_rot, fov, width, height)
+        p2 = project_point(v2[0]/10, v2[1]/10, v2[2]/10, *cam_pos, *cam_rot, fov, width, height)
+        p3 = project_point(v3[0]/10, v3[1]/10, v3[2]/10, *cam_pos, *cam_rot, fov, width, height)
 
-        # Рисуем только если все три точки видимы
         if p1 and p2 and p3:
-            draw_filled_triangle(screen, [p1[:2], p2[:2], p3[:2]], face['color'])
+            draw_triangle_zbuf(screen_arr, zbuffer.buf, p1, p2, p3, face['color'])
             drawn_count += 1
-            
+
     return drawn_count
